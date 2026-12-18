@@ -1,0 +1,964 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>harness</title>
+  </head>
+  <body>
+    <pre id="result">RUNNING</pre>
+    <iframe id="app" style="width: 1440px; height: 1200px; border: 1px solid #ccc"></iframe>
+    <script>
+      const out = [];
+      const log = (name, pass, detail) =>
+        out.push(`${pass ? "PASS" : "FAIL"} | ${name}${detail ? " | " + detail : ""}`);
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const resultEl = document.getElementById("result");
+      const flush = () => {
+        const text = out.join("\n");
+        resultEl.textContent = text;
+        try {
+          fetch("http://localhost:9999/result", { method: "POST", mode: "no-cors", body: text });
+        } catch {}
+      };
+      const frame = document.getElementById("app");
+      const d = () => frame.contentDocument;
+      const w = () => frame.contentWindow;
+      const bodyText = () => d().body.textContent || "";
+      const has = (t) => bodyText().includes(t);
+      const count = (t) =>
+        [...d().querySelectorAll("*")].filter((e) => (e.textContent || "").trim() === t).length;
+
+      async function waitFor(fn, ms = 6000, step = 100) {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          try {
+            if (fn()) return true;
+          } catch {}
+          await sleep(step);
+        }
+        return false;
+      }
+      const waitBody = (t) => waitFor(() => has(t));
+
+      // The app exposes its resolved api instance on window.__api, so the harness reads
+      // the exact same module realm as the app (no separate Vite module instance).
+      const waitApi = () => waitFor(() => !!w().__api);
+      const probeTemplates = async () => (await w().__api.templates.list()).data;
+      const probeMeasurements = async (id) => (await w().__api.measurements.listByCustomer(id)).data;
+      const probeOrders = async (params = { page: 1, pageSize: 20 }) =>
+        (await w().__api.orders.list(params)).data;
+      const probeOrder = async (id) => (await w().__api.orders.get(id)).data;
+
+      function buttonWith(text, root = d()) {
+        return [...root.querySelectorAll("button")].find((b) =>
+          (b.textContent || "").trim().includes(text)
+        );
+      }
+      const clickButton = (t) => {
+        const b = buttonWith(t);
+        if (!b) return false;
+        b.click();
+        return true;
+      };
+      const overlay = () => {
+        const els = [...d().querySelectorAll("div.fixed.inset-0")];
+        return els[els.length - 1] || null;
+      };
+      const dialogButton = (t) => {
+        const o = overlay();
+        return o ? buttonWith(t, o) : null;
+      };
+      const clickDialogButton = (t) => {
+        const b = dialogButton(t);
+        if (!b) return false;
+        b.click();
+        return true;
+      };
+      function setValue(el, value) {
+        if (!el) return;
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set;
+        setter.call(el, value);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      function setSelect(el, value) {
+        if (!el) return;
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set;
+        setter.call(el, value);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      const linkWith = (text) =>
+        [...d().querySelectorAll("a")].find((a) => (a.textContent || "").trim().includes(text));
+      async function nav(path) {
+        frame.src = `${location.origin}${path}`;
+        await new Promise((res) => {
+          frame.onload = res;
+        });
+        await waitFor(() => (d()?.body?.textContent || "").length > 0);
+        await waitApi();
+        await sleep(300);
+      }
+      // In-app navigation (no reload), so the mock keeps what earlier steps changed.
+      async function go(path) {
+        w().history.pushState({}, "", path);
+        w().dispatchEvent(new (w().PopStateEvent)("popstate"));
+        await sleep(300);
+      }
+      function cardByName(name) {
+        const span = [...d().querySelectorAll("span")].find(
+          (e) => (e.textContent || "").trim() === name
+        );
+        return span ? span.closest(".cursor-pointer") : null;
+      }
+
+      async function main() {
+        try {
+          // ================= Measurements page =================
+          await nav("/measurements");
+          log("measurements: header", await waitBody("Measurement Templates"));
+          log("measurements: 24 built-in badges", count("Built-in") === 24, `count=${count("Built-in")}`);
+          log("measurements: Men/Kids/Unisex sections", has("Men") && has("Kids") && has("Unisex"));
+          log(
+            "measurements: search input",
+            !!d().querySelector('input[placeholder="Search templates..."]')
+          );
+
+          const t0 = await probeTemplates();
+          log("probe: 24 templates seeded (19 + 5 Darzee garments)", t0.length === 24 && ["Indo Western", "T-Shirt", "Co-ord Set", "Bandi", "Pajama"].every((n) => t0.some((t) => t.name === n)), `total=${t0.length}`);
+
+          // ---- create via UI ----
+          clickButton("Add Template");
+          log(
+            "create dialog: opens",
+            await waitFor(() => !!overlay() && !!d().querySelector('input[placeholder="e.g. Office Blazer"]'))
+          );
+          clickDialogButton("Add Field");
+          await waitFor(() => !!d().querySelector('input[placeholder="Field 2 label (e.g. Chest)"]'));
+          setValue(d().querySelector('input[placeholder="e.g. Office Blazer"]'), "Harness Test Blazer");
+          setValue(d().querySelector('input[placeholder="Field 1 label (e.g. Chest)"]'), "Chest");
+          setValue(d().querySelector('input[placeholder="Field 2 label (e.g. Chest)"]'), "Shoulder");
+          await sleep(150);
+          clickDialogButton("Add Template");
+          log("create: dialog closes", await waitFor(() => !overlay()));
+
+          // The list must reflect the new template without any manual interaction.
+          log("create: rendered in list (no manual re-render)", await waitBody("Harness Test Blazer"));
+
+          const t1 = await probeTemplates();
+          const created = t1.find((t) => t.name === "Harness Test Blazer");
+          log(
+            "create: persisted to store",
+            !!created && created.category === "men" && created.is_builtin === 0 && created.field_count === 2,
+            created ? `cat=${created.category} builtin=${created.is_builtin} fields=${created.field_count}` : "not found"
+          );
+          log("create: custom badge shown", count("Custom") >= 1, `custom=${count("Custom")}`);
+
+          // ---- detail ----
+          cardByName("Harness Test Blazer")?.click();
+          log(
+            "detail dialog: shows fields",
+            await waitFor(() => !!overlay() && has("Chest") && has("Shoulder"))
+          );
+
+          // ---- edit via UI ----
+          clickDialogButton("Edit");
+          await waitFor(() => {
+            const n = d().querySelector('input[placeholder="e.g. Office Blazer"]');
+            return n && n.value === "Harness Test Blazer";
+          });
+          log(
+            "edit dialog: prefilled name + field",
+            d().querySelector('input[placeholder="e.g. Office Blazer"]')?.value === "Harness Test Blazer" &&
+              !!d().querySelector('input[placeholder="Field 1 label (e.g. Chest)"]')
+          );
+          setValue(d().querySelector('input[placeholder="e.g. Office Blazer"]'), "Harness Edited Blazer");
+          await sleep(150);
+          clickDialogButton("Save Changes");
+          await waitFor(() => !overlay());
+          const t2 = await probeTemplates();
+          log(
+            "edit: persisted rename in store",
+            t2.some((t) => t.name === "Harness Edited Blazer") &&
+              !t2.some((t) => t.name === "Harness Test Blazer")
+          );
+          log("edit: rendered rename (no manual re-render)", await waitBody("Harness Edited Blazer"));
+
+          // ---- delete via UI ----
+          const customCard = cardByName("Harness Edited Blazer");
+          const delBtn =
+            customCard &&
+            [...customCard.querySelectorAll("button")].find((b) => (b.textContent || "").includes("Delete"));
+          if (delBtn) delBtn.click();
+          log("delete: confirm dialog", await waitFor(() => has("Delete Template")));
+          clickDialogButton("Delete");
+          await waitFor(() => !has("Delete Template"));
+          const t3 = await probeTemplates();
+          log(
+            "delete: removed from store",
+            !t3.some((t) => t.name === "Harness Edited Blazer") && t3.length === 24,
+            `total=${t3.length}`
+          );
+          log("delete: back to 24 built-in badges", count("Built-in") === 24);
+
+          // ---- built-in protection ----
+          const builtinCard = cardByName("Men's Shirt");
+          log(
+            "protection: built-in card has no Edit/Delete",
+            !!builtinCard &&
+              ![...builtinCard.querySelectorAll("button")].some((b) =>
+                /Edit|Delete/.test(b.textContent || "")
+              )
+          );
+
+          // ================= Customer detail: measurements =================
+          await nav("/customers/1?view=measurements");
+          log("customer: name header", await waitBody("Rajesh Kumar"));
+          const m0 = await probeMeasurements("1");
+          log("probe: 2 sample measurements for customer 1", m0.length === 2, `total=${m0.length}`);
+          log("customer: measurements listed", has("Blue cotton shirt") && has("Formal trouser"));
+          log(
+            "customer: list shows template + field count",
+            has("Men's Shirt") && has("Men's Pant / Trouser") && has("9 fields")
+          );
+
+          // view a measurement
+          clickButton("View");
+          const viewOk = await waitFor(() => (overlay()?.querySelectorAll("li").length || 0) > 0);
+          log("measurement detail: opens with value rows", viewOk, `rows=${overlay()?.querySelectorAll("li").length}`);
+          log(
+            "measurement detail: Reuse/Edit/Close buttons",
+            !!dialogButton("Reuse") && !!dialogButton("Edit") && !!dialogButton("Close")
+          );
+
+          // reuse from detail -> new measurement (copy)
+          clickDialogButton("Reuse");
+          const reuseOk = await waitFor(() => {
+            const n = d().querySelector('input[placeholder="e.g. Blue cotton shirt"]');
+            return n && /\(copy\)$/.test(n.value);
+          });
+          log("reuse: prefills name with (copy) + values", reuseOk);
+          const reuseNums = [...(overlay()?.querySelectorAll('input[type="number"]') || [])].map((i) => i.value);
+          log(
+            "reuse: value inputs prefilled",
+            reuseNums.length > 0 && reuseNums.filter((v) => v !== "").length === reuseNums.length,
+            `filled=${reuseNums.filter((v) => v !== "").length}/${reuseNums.length}`
+          );
+          clickDialogButton("Cancel");
+          await waitFor(() => !overlay());
+
+          // record a measurement via UI (pick an outfit with nothing saved yet)
+          d().querySelector('[aria-label="Measure Kurta Pajama (Men)"]').click();
+          const recOpen = await waitFor(
+            () => !!overlay() && !!d().querySelector('input[placeholder="e.g. Blue cotton shirt"]')
+          );
+          log("record dialog: opens", recOpen);
+          const fieldCount = overlay()?.querySelectorAll('input[type="number"]').length || 0;
+          log("record dialog: numeric fields rendered", fieldCount > 0, `count=${fieldCount}`);
+          setValue(d().querySelector('input[placeholder="e.g. Blue cotton shirt"]'), "Harness Measurement");
+          setValue(overlay()?.querySelector('input[type="number"]'), "40");
+          await sleep(150);
+          clickDialogButton("Save Measurement");
+          await waitFor(() => !overlay());
+          log("record: rendered in list (no manual re-render)", await waitBody("Harness Measurement"));
+          const m1 = await probeMeasurements("1");
+          const newMeas = m1.find((m) => m.name === "Harness Measurement");
+          log(
+            "record: persisted + value_count",
+            !!newMeas && newMeas.value_count === 1 && newMeas.template_name,
+            newMeas ? `template=${newMeas.template_name} values=${newMeas.value_count}` : "not found"
+          );
+
+          // validation: empty name blocked
+          d().querySelector('[aria-label="Measure Dhoti"]').click();
+          await waitFor(() => !!overlay() && !!d().querySelector('input[placeholder="e.g. Blue cotton shirt"]')?.value);
+          setValue(d().querySelector('input[placeholder="e.g. Blue cotton shirt"]'), "");
+          await sleep(100);
+          clickDialogButton("Save Measurement");
+          await sleep(400);
+          log(
+            "validation: empty name shows error + dialog stays",
+            !!overlay() && !!overlay().querySelector(".text-error"),
+            `overlayStays=${!!overlay()}`
+          );
+          clickDialogButton("Cancel");
+
+          // ================= Orders =================
+          await nav("/orders");
+          log("orders: header", await waitBody("Orders"));
+          log("orders: search box", !!d().querySelector('input[aria-label="Search orders"]'));
+          log("orders: tabs with counts", await waitFor(() => (d().querySelector('[data-testid="order-tab-active"]')?.textContent || "") === "Active (5)"),
+            d().querySelector('[data-testid="order-tab-active"]')?.textContent);
+          log("orders: outfit status filter on Active", !!d().querySelector('select[aria-label="Filter by outfit status"]'));
+
+          const o0 = await probeOrders();
+          log("probe: 7 orders seeded", o0.total === 7, `total=${o0.total}`);
+          log(
+            "orders: list shows order no + customer name",
+            has("ORD-2025-0001") && has("Rajesh Kumar")
+          );
+
+          // ---- search by customer name ----
+          setValue(d().querySelector('input[aria-label="Search orders"]'), "Rajesh");
+          log(
+            "orders: search by customer name filters list",
+            await waitFor(() => has("ORD-2025-0001") && !has("Arun Sharma"))
+          );
+
+          // ---- search by order no ----
+          setValue(d().querySelector('input[aria-label="Search orders"]'), "ORD-2025-0002");
+          log(
+            "orders: search by order no",
+            await waitFor(() => has("ORD-2025-0002") && !has("ORD-2025-0001"))
+          );
+          setValue(d().querySelector('input[aria-label="Search orders"]'), "");
+          await waitFor(() => has("ORD-2025-0001") && has("ORD-2025-0003"));
+
+          // ---- tabs (Phase 6) ----
+          const tabBtn = (t) => d().querySelector(`[data-testid="order-tab-${t}"]`);
+          log("tabs: counts per tab", ["Past Due (0)", "Upcoming (5)", "Pending Payment (0)", "Delivered (1)", "Draft (0)", "Cancelled (1)"]
+            .every((label, i) => tabBtn(["past_due", "upcoming", "pending_payment", "delivered", "draft", "cancelled"][i])?.textContent === label),
+            [...d().querySelectorAll('[role="tab"]')].map((t) => t.textContent).join(" | "));
+          log("tabs: Active hides delivered + cancelled", !has("ORD-2025-0005") && !has("ORD-2025-0006") && has("ORD-2025-0002"));
+          tabBtn("delivered").click();
+          log("tabs: Delivered tab", await waitFor(() => has("ORD-2025-0005") && !has("ORD-2025-0001")));
+          log("tabs: delivery date filter on Delivered", !!d().querySelector('input[aria-label="Filter by delivery date"]')
+            && !d().querySelector('select[aria-label="Filter by outfit status"]'));
+          log("tabs: selected tab kept in URL", w().location.search === "?tab=delivered");
+          tabBtn("cancelled").click();
+          log("tabs: Cancelled tab", await waitFor(() => has("ORD-2025-0006") && !has("ORD-2025-0005")));
+          tabBtn("draft").click();
+          log("tabs: empty Draft tab message", await waitFor(() => has("No saved drafts.")));
+          tabBtn("active").click();
+          await waitFor(() => has("ORD-2025-0001"));
+
+          // ---- outfit status filter ----
+          setSelect(d().querySelector('select[aria-label="Filter by outfit status"]'), "stitching");
+          log("orders: outfit status filter", await waitFor(() => has("ORD-2025-0001") && !has("ORD-2025-0003")));
+          setSelect(d().querySelector('select[aria-label="Filter by outfit status"]'), "");
+          await waitFor(() => has("ORD-2025-0003"));
+
+          // ---- expandable rows ----
+          d().querySelector('[aria-label="Show items of order ORD-2025-0001"]').click();
+          log("orders: row expands into outfit sub-rows", await waitFor(() =>
+            !!d().querySelector('[data-testid="order-subrow-oi1"]') && !!d().querySelector('[data-testid="order-subrow-oi2"]')
+            && d().querySelector('[data-testid="order-subrow-oi1"]').textContent.includes("Men's Shirt × 2")));
+          log("orders: sub-row shows item cost + profit", d().querySelector('[data-testid="order-subrow-oi1"]').textContent.includes("₹440"));
+          d().querySelector('[aria-label="Hide items of order ORD-2025-0001"]').click();
+          log("orders: row collapses", await waitFor(() => !d().querySelector('[data-testid="order-subrow-oi1"]')));
+          log("orders: phone column", has("9876543210"));
+
+          // ---- making cost columns (internal) ----
+          log("orders: Making Cost + Profit columns", has("Making Cost") && has("Profit"));
+          const o1Row = [...d().querySelectorAll("tr")].find((tr) => (tr.textContent || "").includes("ORD-2025-0001"));
+          log(
+            "orders: o1 row shows cost ₹700 + profit ₹4,000",
+            !!o1Row && o1Row.textContent.includes("₹700") && o1Row.textContent.includes("₹4,000"),
+            o1Row ? o1Row.textContent : "row missing"
+          );
+
+          // ---- open detail ----
+          d().querySelector('[aria-label="View order ORD-2025-0001"]').click();
+          log("order detail: opens", await waitFor(() => has("Download Invoice")));
+          log(
+            "order detail: items listed",
+            has("Men's Shirt - Cotton") && has("Men's Trouser - Cotton")
+          );
+          log("order detail: whatsapp link", !!d().querySelector('a[href*="wa.me"]'));
+          const costsCard = d().querySelector('[data-testid="order-costs"]');
+          log(
+            "order detail: making cost + profit card",
+            !!costsCard && costsCard.textContent.includes("₹700") && costsCard.textContent.includes("₹4,000"),
+            costsCard ? costsCard.textContent : "missing"
+          );
+          log(
+            "order detail: per-item cost (2 shirts × ₹220 = ₹440)",
+            [...d().querySelectorAll('[data-testid^="order-item-cost-"]')].some((e) => e.textContent.includes("₹440"))
+          );
+          const waText = decodeURIComponent(d().querySelector('a[href*="wa.me"]').getAttribute("href"));
+          log(
+            "whatsapp message never includes cost/profit",
+            !/making|profit|internal/i.test(waText) && !waText.includes("₹700") && waText.includes("₹4700.00")
+          );
+
+          // ---- invoice (real PDF now; details checked in Phase 9 below) ----
+          clickButton("Download Invoice");
+          log("order detail: invoice downloads", await waitFor(() => has("Invoice saved:"), 20000));
+
+          // ---- UPI QR dialog ----
+          clickButton("Show UPI QR");
+          log(
+            "order detail: UPI QR dialog renders QR svg",
+            await waitFor(() => !!overlay() && !!overlay().querySelector("svg"))
+          );
+          clickDialogButton("Close");
+          await waitFor(() => !overlay());
+
+          // ---- order status change ----
+          setSelect(d().querySelector('select[aria-label="Update order status"]'), "ready");
+          await sleep(700);
+          const stOrder = await probeOrder("o1");
+          log("order detail: status change persists", stOrder.status === "ready", `status=${stOrder.status}`);
+
+          // ---- add item ----
+          clickButton("Add Item");
+          await waitFor(() => !!overlay() && !!d().querySelector('select[aria-label="Garment template"]'));
+          setSelect(d().querySelector('select[aria-label="Garment template"]'), "t8");
+          setValue(d().querySelector('input[aria-label="Item description"]'), "Harness Blazer");
+          setValue(d().querySelector('input[aria-label="Item quantity"]'), "1");
+          setValue(d().querySelector('input[aria-label="Item unit price"]'), "2600");
+          await sleep(150);
+          clickDialogButton("Add Item");
+          await waitFor(() => !overlay());
+          log("order item: added renders in list", await waitBody("Harness Blazer"));
+          await sleep(500);
+          const od = await probeOrder("o1");
+          log(
+            "order item: persisted + total recomputed",
+            od.items.length === 3 && od.total_amount === 7300,
+            `items=${od.items.length} total=${od.total_amount}`
+          );
+
+          // ---- item status change ----
+          setSelect(d().querySelector('select[aria-label="Status for Harness Blazer"]'), "ready");
+          await sleep(700);
+          const od2 = await probeOrder("o1");
+          const blazer = od2.items.find((i) => i.description === "Harness Blazer");
+          log("order item: status change persists", blazer?.status === "ready", `status=${blazer?.status}`);
+
+          // ---- edit order meta ----
+          clickButton("Edit Order");
+          await waitFor(() => !!overlay() && !!d().querySelector('textarea[aria-label="Notes"]'));
+          setValue(d().querySelector('textarea[aria-label="Notes"]'), "Harness note");
+          await sleep(150);
+          clickDialogButton("Save Changes");
+          await waitFor(() => !overlay());
+          await sleep(500);
+          const od3 = await probeOrder("o1");
+          log("order: meta edit persists notes", od3.notes === "Harness note", `notes=${od3.notes}`);
+
+          // ---- create order via form ----
+          clickButton("Back");
+          await waitFor(() => !!linkWith("New Order"));
+          linkWith("New Order").click();
+          log("new order: step 1 customer grid", await waitFor(() => !!d().querySelector('[aria-label="Select customer Arun Sharma"]')));
+          clickButton("Next");
+          log("new order: can't skip customer", await waitFor(() => has("Select or add a customer") && !!d().querySelector('[role="alert"]')));
+          d().querySelector('[aria-label="Select customer Arun Sharma"]').click();
+          await sleep(100);
+          log("new order: customer selected", d().querySelector('[aria-label="Select customer Arun Sharma"]').getAttribute("aria-checked") === "true");
+          clickButton("Next");
+          await waitFor(() => !!d().querySelector(`[aria-label="Outfit Men's Shirt"]`));
+          clickButton("Next");
+          log("new order: needs an outfit", await waitFor(() => has("Select at least one outfit")));
+          d().querySelector(`[aria-label="Outfit Men's Shirt"]`).click();
+          await sleep(100);
+          clickButton("Next");
+          await waitFor(() => !!d().querySelector('input[aria-label="Description for item 1"]'));
+          log("new order: description prefilled from garment", d().querySelector('input[aria-label="Description for item 1"]').value === "Men's Shirt");
+          setValue(d().querySelector('input[aria-label="Description for item 1"]'), "Harness Suit");
+          d().querySelector('[aria-label="Increase quantity for item 1"]').click();
+          await sleep(100);
+          clickButton("Next");
+          log("new order: price required", await waitFor(() => has("Enter the stitching price")));
+          setValue(d().querySelector('input[aria-label="Unit price for item 1"]'), "1000");
+          await sleep(250);
+          log("new order: price error clears on edit", ![...d().querySelectorAll("p.text-xs")].some((p) => p.textContent === "Enter the stitching price"));
+          log(
+            "new order: garment default cost prefilled (₹220 × 2)",
+            (d().querySelector('[data-testid="draft-item-cost-0"]')?.textContent || "").includes("₹440")
+          );
+          log("new order: price breakup", (d().querySelector('[data-testid="price-breakup-0"]')?.textContent || "").includes("₹2,000"));
+          clickButton("Next");
+          await waitFor(() => !!d().querySelector('[data-testid="summary-items"]'));
+          log(
+            "new order: totals show cost + profit",
+            (d().querySelector('[data-testid="new-order-costs"]')?.textContent || "").includes("₹1,560")
+          );
+          setValue(d().querySelector('input[aria-label="Advance amount"]'), "500");
+          setSelect(d().querySelector('select[aria-label="Advance payment method"]'), "upi");
+          await sleep(200);
+          log(
+            "new order: balance due after advance",
+            (d().querySelector('[data-testid="new-order-balance"]')?.textContent || "").includes("₹1,500")
+          );
+          clickButton("Finish Order");
+          log(
+            "new order: navigates to detail",
+            await waitFor(() => has("Harness Suit") && has("Download Invoice"))
+          );
+          await sleep(300);
+          const newOrderId = w().location.pathname.split("/").pop();
+          const createdOrder = await probeOrder(newOrderId);
+          log(
+            "new order: persisted to store",
+            !!createdOrder &&
+              createdOrder.customer_id === "2" &&
+              createdOrder.total_amount === 2000 &&
+              createdOrder.items?.[0]?.description === "Harness Suit",
+            createdOrder
+              ? `id=${newOrderId} total=${createdOrder.total_amount} items=${createdOrder.items?.length}`
+              : "not found"
+          );
+          log(
+            "new order: making cost saved",
+            !!createdOrder && createdOrder.making_cost === 440 && createdOrder.items?.[0]?.costs?.length === 4,
+            createdOrder ? `cost=${createdOrder.making_cost}` : "not found"
+          );
+
+          // ================= Payments (Phase 4) =================
+          log(
+            "advance: saved as first payment",
+            !!createdOrder && createdOrder.amount_paid === 500 && createdOrder.payments?.[0]?.method === "upi"
+              && createdOrder.payments?.[0]?.note === "Advance",
+            createdOrder ? `paid=${createdOrder.amount_paid}` : "not found"
+          );
+          log("payments: coming-soon note removed", !has("Recording payments is coming soon"));
+          clickButton("Receive Payment");
+          log("receive payment: dialog opens", await waitFor(() => !!d().querySelector('[aria-label="Receive payment"]')));
+          log(
+            "receive payment: prefilled with due (₹1,500)",
+            d().querySelector('input[aria-label="Payment amount"]')?.value === "1500"
+          );
+          d().querySelector('input[name="payment-method"][value="bank"]').click();
+          await waitFor(() => !!d().querySelector('input[aria-label="Payment reference"]'));
+          setValue(d().querySelector('input[aria-label="Payment reference"]'), "UTR123");
+          setValue(d().querySelector('input[aria-label="Payment note"]'), "Balance");
+          clickButton("Save Payment");
+          log("receive payment: dialog closes", await waitFor(() => !d().querySelector('[aria-label="Receive payment"]')));
+          await waitFor(() => has("Paid in full"));
+          const paidOrder = await probeOrder(newOrderId);
+          log(
+            "receive payment: persisted + order fully paid",
+            paidOrder.amount_paid === 2000 && paidOrder.payments.length === 2 && paidOrder.payments[1].upi_ref === "UTR123",
+            `paid=${paidOrder.amount_paid}`
+          );
+          log("receive payment: UI shows Paid in full + bank label", has("Paid in full") && has("Bank transfer") && has("Ref UTR123"));
+          w().confirm = () => true;
+          d().querySelector('button[aria-label="Delete payment of ₹1,500"]').click();
+          await waitFor(() => !has("Ref UTR123"));
+          await sleep(300);
+          const afterDel = await probeOrder(newOrderId);
+          log("delete payment: amount_paid recomputed", afterDel.amount_paid === 500 && afterDel.payments.length === 1, `paid=${afterDel.amount_paid}`);
+          log("delete payment: due shows again", has("₹1,500"));
+
+          // ---- delete order ----
+          clickButton("Delete Order");
+          log("delete order: confirm dialog", await waitFor(() => has("Delete order?")));
+          clickDialogButton("Delete Order");
+          log("delete order: returns to list", await waitFor(() => !has("Download Invoice")));
+          await sleep(500);
+          const oAfterDelete = await probeOrders();
+          log("delete order: removed from store", oAfterDelete.total === 7, `total=${oAfterDelete.total}`);
+
+          // ================= Settings → Making Costs =================
+          await nav("/settings");
+          log("settings: Making Costs section", await waitBody("Making Costs"));
+          await waitFor(() => !!d().querySelector(`button[aria-label="Edit making cost for Men's Shirt"]`));
+          d().querySelector(`button[aria-label="Edit making cost for Men's Shirt"]`).click();
+          await waitFor(() => !!d().querySelector(`input[aria-label="Men's Shirt cost line 1 amount"]`));
+          setValue(d().querySelector(`input[aria-label="Men's Shirt cost line 1 amount"]`), "200");
+          await sleep(150);
+          clickButton("Save");
+          log("settings: cost default saved", await waitFor(() => has("Saved")));
+          const cdAfter = (await w().__api.costDefaults.list()).data.filter((x) => x.template_id === "t1");
+          const t1PerPiece = cdAfter.reduce((sum, x) => sum + x.amount, 0);
+          log("settings: shirt default persisted (₹270/piece)", t1PerPiece === 270, `perPiece=${t1PerPiece}`);
+          log("settings: list shows new per-piece cost", d().querySelector('[data-testid="cost-default-t1"]').textContent.includes("₹270"));
+
+          // ================= Customer → Orders / Payments tabs =================
+          await nav("/customers/1");
+          await waitBody("Rajesh Kumar");
+          const tab = (label) => [...d().querySelectorAll('[role="tab"]')].find((t) => t.textContent.trim() === label);
+          const openTab = (label) => {
+            const t = tab(label);
+            t.dispatchEvent(new (w().MouseEvent)("mousedown", { bubbles: true, button: 0 }));
+            t.click();
+          };
+          openTab("Orders");
+          log("customer: orders tab lists real orders", await waitFor(() => has("ORD-2025-0001") && has("ORD-2025-0007")));
+          openTab("Payments");
+          log(
+            "customer: payments tab lists payments + total",
+            await waitFor(() => has("Total received") && has("₹3,500") && has("ORD-2025-0007"))
+          );
+
+          // ================= Phase 5: Darzee order details =================
+          await nav("/orders");
+          await waitFor(() => has("ORD-2025-0001"));
+          const outfitOpts = [...d().querySelectorAll('select[aria-label="Filter by outfit status"] option')].map((o) => o.value);
+          log(
+            "statuses: Darzee workflow in outfit filter",
+            ["accepted", "cutting", "stitching", "finishing", "ready"].every((st) => outfitOpts.includes(st)) && !outfitOpts.includes("pending"),
+            outfitOpts.join(",")
+          );
+          log("statuses: seeded orders show Accepted", has("Accepted"));
+          d().querySelector('[aria-label="View order ORD-2025-0001"]').click();
+          await waitFor(() => has("Download Invoice"));
+          log(
+            "item details: priority, stitch options, instructions shown",
+            has("Priority") && has("Collar: Mandarin") && has("Slim fit, no chest pocket")
+          );
+          log(
+            "item details: charge listed and billed (₹3,000 + ₹200)",
+            (d().querySelector('[data-testid="order-item-charges-oi1"]')?.textContent || "").includes("Designer buttons") && has("₹3,200")
+          );
+          log(
+            "item details: trial + delivery dates shown",
+            /Trial .*Delivery/.test(d().querySelector('[data-testid="order-item-dates-oi1"]')?.textContent || "")
+          );
+
+          // Order status follows the slowest item.
+          setSelect(d().querySelector(`select[aria-label="Status for Men's Shirt - Cotton"]`), "finishing");
+          await sleep(500);
+          log("status sync: order stays at slowest item", (await probeOrder("o1")).status === "cutting");
+          setSelect(d().querySelector(`select[aria-label="Status for Men's Trouser - Cotton"]`), "finishing");
+          await sleep(500);
+          log("status sync: order moves to finishing", (await probeOrder("o1")).status === "finishing");
+          log("status sync: badge updates", await waitFor(() => !!d().querySelector('[data-testid="order-status-finishing"]')));
+
+          // Edit an item's details through the dialog.
+          d().querySelector(`[aria-label="Edit Men's Trouser - Cotton"]`).click();
+          await waitFor(() => !!d().querySelector('[aria-label="Item Pant Fit"]'));
+          buttonWith("Slim", d().querySelector('[aria-label="Item Pant Fit"]')).click();
+          d().querySelector('[aria-label="Item work type"] input[value="alteration"]').click();
+          d().querySelector('[aria-label="Item add charge"]').click();
+          await sleep(100);
+          setValue(d().querySelector('input[aria-label="Item charge 1 name"]'), "Belt loops");
+          setValue(d().querySelector('input[aria-label="Item charge 1 amount"]'), "80");
+          await sleep(150);
+          log("edit item: dialog total includes charge", (d().querySelector('[data-testid="item-dialog-total"]')?.textContent || "").includes("₹1,580"));
+          clickDialogButton("Save Changes");
+          await waitFor(() => !d().querySelector('[aria-label="Item Pant Fit"]'));
+          const o1After = await probeOrder("o1");
+          const trouser = o1After.items.find((i) => i.id === "oi2");
+          log(
+            "edit item: details persisted",
+            trouser.stitch_options["pant.fit"] === "Slim" && trouser.work_type === "alteration"
+              && trouser.charges.length === 1 && trouser.amount === 1580 && o1After.total_amount === 4780,
+            `amount=${trouser.amount} total=${o1After.total_amount}`
+          );
+          log("edit item: alteration badge shown", await waitFor(() => has("Alteration")));
+
+          // New order with details, saved as a draft, then confirmed.
+          await nav("/orders");
+          await waitFor(() => !!linkWith("New Order"));
+          linkWith("New Order").click();
+          await waitFor(() => !!d().querySelector('[aria-label="Select customer Amit Patel"]'));
+          d().querySelector('[aria-label="Select customer Amit Patel"]').click();
+          await sleep(100);
+          clickButton("Next");
+          await waitFor(() => !!d().querySelector('[aria-label="Outfit Kurta Pajama (Men)"]'));
+          log("new garments: in outfit picker", ["Indo Western", "Co-ord Set", "Bandi", "T-Shirt", "Pajama"]
+            .every((n) => !!d().querySelector(`[aria-label="Outfit ${n}"]`)));
+          d().querySelector('[aria-label="Outfit Kurta Pajama (Men)"]').click();
+          await sleep(100);
+          d().querySelector('[aria-label="Outfit Bandi"]').click();
+          await sleep(100);
+          log("outfits: multi-select count", (d().querySelector('[data-testid="outfits-selected"]')?.textContent || "") === "2 selected");
+          d().querySelector('[aria-label="Outfit Bandi"]').click();
+          await sleep(100);
+          log("outfits: untick removes", (d().querySelector('[data-testid="outfits-selected"]')?.textContent || "") === "1 selected");
+          clickButton("Next");
+          await waitFor(() => !!d().querySelector('input[aria-label="Description for item 1"]'));
+          setValue(d().querySelector('input[aria-label="Description for item 1"]'), "Harness Kurta Pajama");
+          setValue(d().querySelector('input[aria-label="Unit price for item 1"]'), "1200");
+          await sleep(150);
+          await waitFor(() => !!d().querySelector('[aria-label="Item 1 Kurta Collar"]'));
+          log("new order: two-piece garment shows kurta + pajama options",
+            !!d().querySelector('[aria-label="Item 1 Pajama Style"]'));
+          buttonWith("Mandarin", d().querySelector('[aria-label="Item 1 Kurta Collar"]')).click();
+          await sleep(100);
+          buttonWith("Churidar", d().querySelector('[aria-label="Item 1 Pajama Style"]')).click();
+          await sleep(100);
+          buttonWith("Churidar", d().querySelector('[aria-label="Item 1 Pajama Style"]')).click();
+          await sleep(100);
+          log("new order: clicking a chosen option clears it",
+            buttonWith("Churidar", d().querySelector('[aria-label="Item 1 Pajama Style"]')).getAttribute("aria-pressed") === "false");
+          buttonWith("Aligarhi", d().querySelector('[aria-label="Item 1 Pajama Style"]')).click();
+          await sleep(100);
+          d().querySelector('input[aria-label="Item 1 priority"]').click();
+          setValue(d().querySelector('input[aria-label="Item 1 trial date"]'), "2030-01-10");
+          setValue(d().querySelector('textarea[aria-label="Item 1 special instructions"]'), "Loose fit");
+          d().querySelector('[aria-label="Item 1 add charge"]').click();
+          await sleep(100);
+          setValue(d().querySelector('input[aria-label="Item 1 charge 1 name"]'), "Lining");
+          setValue(d().querySelector('input[aria-label="Item 1 charge 1 amount"]'), "150");
+          await sleep(200);
+          log("new order: amount includes charge (₹1,350)",
+            (d().querySelector('[data-testid="draft-item-amount-0"]')?.textContent || "").includes("₹1,350"));
+          log("new order: charge in price breakup", (d().querySelector('[data-testid="price-breakup-0"]')?.textContent || "").includes("Lining"));
+
+          // Leaving mid-way offers to keep it as a draft.
+          linkWith("Dashboard").click();
+          log("leave prompt: shown on in-app navigation", await waitFor(() => !!d().querySelector('[aria-label="Leave new order"]')));
+          log("leave prompt: stays on the form", w().location.pathname === "/orders/new");
+          clickDialogButton("Keep Editing");
+          log("leave prompt: keep editing keeps work", await waitFor(() => !d().querySelector('[aria-label="Leave new order"]'))
+            && d().querySelector('input[aria-label="Description for item 1"]')?.value === "Harness Kurta Pajama");
+          clickButton("Save as Draft");
+          log("draft: opens detail with draft banner", await waitFor(() => !!d().querySelector('[data-testid="draft-banner"]')));
+          await sleep(300);
+          const draftId = w().location.pathname.split("/").pop();
+          const draftOrder = await probeOrder(draftId);
+          const dItem = draftOrder.items[0];
+          log("draft: saved as draft with placeholder number", draftOrder.is_draft === true && draftOrder.order_no.startsWith("DRAFT-"), draftOrder.order_no);
+          log(
+            "draft: item details persisted",
+            dItem.stitch_options["kurta.collar"] === "Mandarin" && dItem.stitch_options["pajama.style"] === "Aligarhi"
+              && Object.keys(dItem.stitch_options).length === 2 && dItem.is_priority === true && dItem.trial_date !== null
+              && dItem.special_instructions === "Loose fit" && dItem.charges[0]?.label === "Lining" && dItem.amount === 1350,
+            JSON.stringify({ o: dItem.stitch_options, amt: dItem.amount })
+          );
+          log("draft: options shown with piece names", has("Kurta collar: Mandarin") && has("Pajama style: Aligarhi"));
+          clickButton("Confirm Order");
+          log("draft: confirm removes banner", await waitFor(() => !d().querySelector('[data-testid="draft-banner"]')));
+          const confirmedOrder = await probeOrder(draftId);
+          log("draft: confirmed gets ORD- number", confirmedOrder.is_draft === false && /^ORD-\d{4}-\d{4}$/.test(confirmedOrder.order_no), confirmedOrder.order_no);
+
+          setSelect(d().querySelector('select[aria-label="Update order status"]'), "delivered");
+          await sleep(500);
+          log("delivered: order delivery marks every item delivered",
+            (await probeOrder(draftId)).items.every((i) => i.status === "delivered"));
+
+          // ================= Phase 7: Dashboard =================
+          await nav("/dashboard");
+          await waitFor(() => !!d().querySelector('[data-testid="kpi-sales"]'));
+          const inr = (n) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(n);
+          const monthNow = d().querySelector('input[aria-label="Dashboard month"]').value;
+          const dash = (await w().__api.dashboard.summary(monthNow)).data;
+          const tile = (id) => d().querySelector(`[data-testid="kpi-${id}"]`)?.textContent || "";
+          log("dashboard: KPI tiles match the data", tile("sales").includes(inr(dash.kpis.total_sales)) && tile("cost").includes(inr(dash.kpis.making_cost))
+            && tile("profit").includes(inr(dash.kpis.profit)) && tile("received").includes(inr(dash.kpis.amount_received))
+            && tile("orders-received").includes(String(dash.kpis.orders_received)), `${monthNow} sales=${dash.kpis.total_sales}`);
+          log("dashboard: has this month's data", dash.kpis.total_sales > 0 && dash.kpis.orders_received > 0);
+          log("dashboard: profit = sales − cost, margin shown", dash.kpis.profit === dash.kpis.total_sales - dash.kpis.making_cost
+            && tile("profit").includes(`${dash.kpis.margin}% margin`));
+          const sum = (xs, f) => Math.round(xs.reduce((t, x) => t + f(x), 0));
+          log("dashboard: weeks add up to total", sum(dash.weekly, (x) => x.sales) === Math.round(dash.kpis.total_sales)
+            && sum(dash.weekly, (x) => x.making_cost) === Math.round(dash.kpis.making_cost));
+          log("dashboard: outfits add up to total", sum(dash.outfits, (x) => x.revenue) === Math.round(dash.kpis.total_sales)
+            && sum(dash.outfits, (x) => x.making_cost) === Math.round(dash.kpis.making_cost));
+          log("dashboard: cost types add up", sum(dash.cost_by_category, (x) => x.amount) === Math.round(dash.kpis.making_cost));
+          log("dashboard: stitching + alteration = sales", sum(dash.work_split, (x) => x.amount) === Math.round(dash.kpis.total_sales));
+          log("dashboard: outfit table rows", d().querySelectorAll('[data-testid="outfit-table"] tbody tr').length === dash.outfits.length);
+          log("dashboard: weekly chart rendered", !!d().querySelector('[data-testid="panel-weekly"] .recharts-bar-rectangle'));
+          log("dashboard: next month disabled on current month", d().querySelector('[aria-label="Next month"]').disabled);
+          d().querySelector('[aria-label="Previous month"]').click();
+          await sleep(500);
+          const prevMonth = d().querySelector('input[aria-label="Dashboard month"]').value;
+          const prev = (await w().__api.dashboard.summary(prevMonth)).data;
+          log("dashboard: previous month loads", prevMonth !== monthNow && await waitFor(() => tile("sales").includes(inr(prev.kpis.total_sales))),
+            `${prevMonth} sales=${prev.kpis.total_sales}`);
+          log("dashboard: bad month rejected", (await w().__api.dashboard.summary("2026-13")).success === false);
+
+          // ================= Phase 8: customers & measurements =================
+          const api = () => w().__api;
+          const rajeshStats = (await api().customers.stats("1")).data;
+          const rajeshOrders = (await api().orders.list({ customerId: "1", page: 1, pageSize: 100 })).data.items;
+          const counted = rajeshOrders.filter((o) => !o.is_draft && o.status !== "cancelled");
+          const rev = counted.reduce((t, o) => t + o.total_amount, 0);
+          const cost = counted.reduce((t, o) => t + o.making_cost, 0);
+          const pend = counted.reduce((t, o) => t + Math.max(0, o.total_amount - o.amount_paid), 0);
+          log("p8 stats: match the customer's orders", rajeshStats.orders === counted.length && Math.round(rajeshStats.revenue) === Math.round(rev)
+            && Math.round(rajeshStats.making_cost) === Math.round(cost) && Math.round(rajeshStats.pending) === Math.round(pend)
+            && Math.round(rajeshStats.profit) === Math.round(rev - cost), JSON.stringify(rajeshStats));
+          log("p8 stats: margin = profit / revenue", rajeshStats.margin === Math.round((rajeshStats.profit / rajeshStats.revenue) * 1000) / 10);
+          log("p8 stats: unknown customer rejected", (await api().customers.stats("nope")).success === false);
+
+          await go("/customers/1");
+          await waitFor(() => !!d().querySelector('[data-testid="stat-profit"]')?.textContent.includes("margin"));
+          const stat = (k) => d().querySelector(`[data-testid="stat-${k}"]`)?.textContent || "";
+          log("p8 profile: stats tiles", stat("revenue").includes(inr(rajeshStats.revenue)) && stat("cost").includes(inr(rajeshStats.making_cost))
+            && stat("profit").includes(inr(rajeshStats.profit)) && stat("pending").includes(inr(rajeshStats.pending))
+            && stat("orders").includes(String(rajeshStats.orders)));
+          log("p8 profile: cost and profit marked internal", stat("cost").includes("Internal") && stat("profit").includes("Internal"));
+          log("p8 profile: birthday + full address", (d().querySelector('[data-testid="customer-birthday"]')?.textContent || "").includes("14 May 1985")
+            && (d().querySelector('[data-testid="customer-details"]')?.textContent || "").includes("123 MG Road, Bangalore, Karnataka 560001"));
+          log("p8 profile: WhatsApp link has +91", !!d().querySelector('a[href="https://wa.me/919876543210"]'));
+          const activeCount = (await api().orders.tabCounts({ customerId: "1" })).data.active;
+          log("p8 profile: orders tabs for this customer", await waitFor(() =>
+            (d().querySelector('[data-testid="order-tab-active"]')?.textContent || "").includes(`(${activeCount})`)), `active=${activeCount}`);
+          const headTexts = [...d().querySelectorAll("thead th")].map((t) => t.textContent.trim());
+          log("p8 profile: order table drops Customer/Phone", headTexts.includes("Order No") && !headTexts.includes("Customer") && !headTexts.includes("Phone"));
+
+          // ---- edit customer ----
+          d().querySelector('[aria-label="Edit customer"]').click();
+          await waitFor(() => !!d().querySelector('[role="dialog"][aria-label="Edit Customer"]'));
+          log("p8 edit: form prefilled", d().getElementById("cust-city").value === "Bangalore" && d().getElementById("cust-dob").value === "1985-05-14"
+            && d().querySelector('input[name="gender"][value="male"]').checked);
+          setValue(d().getElementById("cust-city"), "Mysuru");
+          setValue(d().getElementById("cust-email"), "");
+          d().querySelector('input[name="gender"][value="other"]').click();
+          await sleep(100);
+          clickDialogButton("Save Changes");
+          await waitFor(() => !d().querySelector('[role="dialog"][aria-label="Edit Customer"]'));
+          const edited = (await api().customers.get("1")).data;
+          log("p8 edit: saved (city, gender, cleared email)", edited.city === "Mysuru" && edited.gender === "other" && edited.email === null && edited.dob !== null,
+            JSON.stringify({ city: edited.city, gender: edited.gender, email: edited.email }));
+          log("p8 edit: profile refreshes", await waitFor(() => (d().querySelector('[data-testid="customer-details"]')?.textContent || "").includes("Mysuru")));
+
+          // ---- validation (same rules as the real backend) ----
+          const future = Date.now() + 5 * 86400000;
+          log("p8 validate: future birthday rejected", (await api().customers.update("1", { dob: future })).success === false);
+          log("p8 validate: bad postal code rejected", (await api().customers.update("1", { postal_code: "56#001" })).success === false);
+          log("p8 validate: bad gender rejected", (await api().customers.update("1", { gender: "x" })).success === false);
+          log("p8 validate: duplicate phone rejected", (await api().customers.update("1", { phone: "8765432109" })).error === "Phone number already exists");
+
+          // ---- customers list ----
+          await go("/customers");
+          await waitFor(() => has("Rajesh Kumar"));
+          const listRow = (await api().customers.list({ page: 1, pageSize: 50 })).data.items.find((c) => c.id === "1");
+          log("p8 list: order count, last order, pending", listRow.order_count === rajeshStats.orders && listRow.pending === rajeshStats.pending
+            && listRow.last_order_date === rajeshStats.last_order_date);
+          const rajeshTr = [...d().querySelectorAll("tr")].find((tr) => tr.textContent.includes("Rajesh Kumar"));
+          log("p8 list: row shows city, orders, pending", !!rajeshTr && rajeshTr.textContent.includes("Mysuru") && rajeshTr.textContent.includes(inr(rajeshStats.pending)));
+
+          // add with every field; lands on the new profile
+          clickButton("Add Customer");
+          await waitFor(() => !!d().querySelector('[role="dialog"][aria-label="Add Customer"]'));
+          clickDialogButton("Add Customer");
+          await sleep(200);
+          log("p8 add: name + phone required", has("Name is required") && has("Enter a 10-digit phone number"));
+          setValue(d().getElementById("cust-name"), "Farida Begum");
+          setValue(d().getElementById("cust-phone"), "9012345678");
+          setValue(d().getElementById("cust-dob"), "1990-02-03");
+          d().querySelector('input[name="gender"][value="female"]').click();
+          setValue(d().getElementById("cust-address"), "4, near clock tower");
+          setValue(d().getElementById("cust-city"), "Belagavi");
+          setValue(d().getElementById("cust-state"), "Karnataka");
+          setValue(d().getElementById("cust-postal"), "590001");
+          await sleep(100);
+          clickDialogButton("Add Customer");
+          const landed = await waitFor(() => /\/customers\/\d+/.test(w().location.pathname) && has("Farida Begum"));
+          const farida = (await api().customers.list({ search: "Farida", page: 1, pageSize: 5 })).data.items[0];
+          log("p8 add: saved and opens profile", landed && farida && farida.gender === "female" && farida.city === "Belagavi"
+            && farida.postal_code === "590001" && new Date(farida.dob).getDate() === 3 && new Date(farida.dob).getHours() === 12);
+          log("p8 add: new customer has zero stats", await waitFor(() => stat("orders").includes("0") && stat("profit").includes("No orders yet")));
+
+          // ---- measurements by outfit ----
+          await go("/customers/1?view=measurements");
+          await waitFor(() => !!d().querySelector(`[aria-label="Measure Men's Shirt"]`));
+          log("p8 grid: saved count on outfit card", d().querySelector(`[aria-label="Measure Men's Shirt"]`).textContent.includes("1 saved"));
+          d().querySelector(`[aria-label="Measure Men's Shirt"]`).click();
+          const shirtNums = () => [...(overlay()?.querySelectorAll('input[type="number"]') || [])].map((i) => i.value);
+          log("p8 outfit: opens with the last saved values", await waitFor(() => shirtNums().length === 9 && shirtNums().every((v) => v !== "")),
+            shirtNums().join(","));
+          log("p8 outfit: numbered fields, no Top/Bottom for a shirt", !!overlay().textContent.includes("1. Length")
+            && !!overlay().textContent.includes("9. Front Opening") && !d().querySelector('[data-testid="measurement-section-top"]'));
+          log("p8 outfit: dated default name", /^Men's Shirt · \d{1,2} \w{3} \d{4}$/.test(d().getElementById("measurement-name").value));
+          setValue(overlay().querySelector('input[type="number"]'), "29.5");
+          await sleep(100);
+          clickDialogButton("Save Measurement");
+          await waitFor(() => !overlay());
+          const shirts = (await probeMeasurements("1")).filter((m) => m.template_id === "t1");
+          const newest = (await api().measurements.get(shirts[0].id)).data;
+          log("p8 outfit: new record kept, old one kept as history", shirts.length === 2 && shirts.some((m) => m.id === "m1")
+            && newest.values.length === 9 && newest.values.find((v) => v.label === "Length").value === 29.5);
+          log("p8 grid: count updates", await waitFor(() => d().querySelector(`[aria-label="Measure Men's Shirt"]`).textContent.includes("2 saved")));
+
+          d().querySelector('[aria-label="Measure Suit (2-Piece)"]').click();
+          await waitFor(() => !!d().querySelector('[data-testid="measurement-section-bottom"]'));
+          const topN = d().querySelectorAll('[data-testid="measurement-section-top"] input').length;
+          const botN = d().querySelectorAll('[data-testid="measurement-section-bottom"] input').length;
+          log("p8 sections: suit split into Top 7 / Bottom 7", topN === 7 && botN === 7, `${topN}/${botN}`);
+          clickDialogButton("Save Measurement");
+          await sleep(300);
+          log("p8 validate: needs a value or a photo", has("Enter at least one measurement or add a photo of the slip"));
+
+          // photo of the slip, picked through the real file input (resized to JPEG)
+          const cnv = d().createElement("canvas");
+          cnv.width = 2400; cnv.height = 1800;
+          const cx = cnv.getContext("2d");
+          cx.fillStyle = "#fffbe6"; cx.fillRect(0, 0, 2400, 1800);
+          cx.fillStyle = "#222"; cx.font = "120px sans-serif"; cx.fillText("Chest 40  Waist 34", 200, 400);
+          const blob = await new Promise((r) => cnv.toBlob(r, "image/png"));
+          const dt = new (w().DataTransfer)();
+          dt.items.add(new (w().File)([blob], "slip.png", { type: "image/png" }));
+          const fileInput = d().querySelector('input[aria-label="Measurement slip photo"]');
+          fileInput.files = dt.files;
+          fileInput.dispatchEvent(new (w().Event)("change", { bubbles: true }));
+          log("p8 photo: preview shown", await waitFor(() => !!d().querySelector('[data-testid="measurement-photo-preview"]')));
+          const previewSrc = d().querySelector('[data-testid="measurement-photo-preview"]')?.getAttribute("src") || "";
+          const pimg = new (w().Image)();
+          await new Promise((r) => { pimg.onload = r; pimg.src = previewSrc; });
+          log("p8 photo: resized JPEG ≤1600px", previewSrc.startsWith("data:image/jpeg") && Math.max(pimg.naturalWidth, pimg.naturalHeight) === 1600,
+            `${pimg.naturalWidth}x${pimg.naturalHeight} ${Math.round(previewSrc.length / 1024)}KB`);
+          clickDialogButton("Save Measurement");
+          await waitFor(() => !overlay());
+          const suit = (await probeMeasurements("1")).find((m) => m.template_id === "t9");
+          log("p8 photo: slip alone is enough to save", !!suit && suit.has_photo === true && suit.value_count === 0);
+          log("p8 photo: list says slip photo", await waitFor(() => has("slip photo")));
+          const suitFull = (await api().measurements.get(suit.id)).data;
+          log("p8 photo: stored on the record", suitFull.photo === previewSrc);
+          const viewBtns = [...d().querySelectorAll("li")].filter((li) => li.textContent.includes("Suit (2-Piece)"));
+          buttonWith("View", viewBtns[0]).click();
+          log("p8 photo: shown in detail view", await waitFor(() => !!d().querySelector('[data-testid="measurement-photo"]') && has("Measurements are on the slip photo")));
+          clickDialogButton("Close");
+          await waitFor(() => !overlay());
+          log("p8 photo: non-image rejected", (await api().measurements.update(suit.id, { photo: "data:text/html;base64,PGI+" })).success === false);
+          log("p8 photo: can be removed", (await api().measurements.update(suit.id, { photo: null })).success
+            && (await api().measurements.get(suit.id)).data.photo === null);
+
+          // ---- delete customer from the profile ----
+          await go(`/customers/${farida.id}`);
+          await waitFor(() => !!d().querySelector('[aria-label="Delete customer"]'));
+          d().querySelector('[aria-label="Delete customer"]').click();
+          await waitFor(() => !!d().querySelector('[role="dialog"][aria-label="Delete customer"]'));
+          clickDialogButton("Delete Customer");
+          log("p8 delete: back to the list, customer gone", await waitFor(() => w().location.pathname === "/customers")
+            && !(await api().customers.list({ page: 1, pageSize: 50 })).data.items.some((c) => c.id === farida.id));
+
+          // ================= Phase 9: invoice PDF + backup screen =================
+          await nav("/orders/o1");
+          await waitFor(() => !!buttonWith("Download Invoice") && !buttonWith("Download Invoice").disabled);
+          clickButton("Download Invoice");
+          log("p9 invoice: PDF generated", await waitFor(() => !!w().__lastInvoice, 20000));
+          const inv = w().__lastInvoice;
+          const o1d = await probeOrder("o1");
+          const head = inv ? String.fromCharCode(...inv.bytes.slice(0, 5)) : "";
+          log("p9 invoice: valid PDF + file name", head === "%PDF-" && inv.name === "Invoice-ORD-2025-0001-Rajesh-Kumar.pdf", `${inv?.name} ${inv?.bytes.length}B`);
+          const invJson = JSON.stringify(inv.data);
+          // "Stitching Cost" is the customer's price line (Darzee's wording); internal costs never appear.
+          log("p9 invoice: nothing internal in the bill data", !/making|profit|karigar|labour|"costs?"|notes/i.test(invJson)
+            && inv.data.items.every((it) => /^(Stitching|Alteration) Cost$/.test(it.work_label)));
+          const itemSum = inv.data.items.reduce((t, it) => t + it.amount, 0);
+          log("p9 invoice: items add up to the total", itemSum === o1d.total_amount && inv.data.total === o1d.total_amount
+            && inv.data.items.every((it) => it.amount === it.qty * it.unit_price + it.charges.reduce((t, c) => t + c.amount, 0)));
+          log("p9 invoice: paid, balance and UPI amount", inv.data.paid === o1d.amount_paid && inv.data.balance === o1d.total_amount - o1d.amount_paid
+            && inv.data.upi && inv.data.upi.amount === inv.data.balance && inv.data.upi.link.includes(`am=${inv.data.balance.toFixed(2)}`));
+          log("p9 invoice: charges + shop details printed", inv.data.items[0].charges.some((c) => c.label === "Designer buttons")
+            && inv.data.shop.phone === "98450 12345" && inv.data.customer.address.includes("560001"));
+          log("p9 invoice: saved notice", await waitFor(() => has("Invoice saved: Invoice-ORD-2025-0001")));
+          const paidUp = (await probeOrders({ page: 1, pageSize: 50 })).items.find((o) => !o.is_draft && o.amount_paid >= o.total_amount);
+          await nav(`/orders/${paidUp.id}`);
+          await waitFor(() => !!buttonWith("Download Invoice") && !buttonWith("Download Invoice").disabled);
+          clickButton("Download Invoice");
+          await waitFor(() => !!w().__lastInvoice, 20000);
+          log("p9 invoice: paid in full has no QR", w().__lastInvoice?.data.balance === 0 && w().__lastInvoice?.data.upi === null, paidUp.order_no);
+
+          await nav("/settings");
+          await waitFor(() => !!d().getElementById("setting-business_phone"));
+          const phoneBox = d().getElementById("setting-business_phone");
+          setValue(phoneBox, "  90080 11223 ");
+          phoneBox.dispatchEvent(new (w().FocusEvent)("focusout", { bubbles: true }));
+          await sleep(500);
+          log("p9 settings: shop phone saved on leaving the box (trimmed)", (await api().settings.getAll()).data.business_phone === "90080 11223");
+          log("p9 settings: backup folder shown", (d().querySelector('[data-testid="backup-folder"]')?.textContent || "").includes("Darzi Backups"));
+          clickButton("Backup Now");
+          log("p9 settings: Backup Now lists a backup", await waitFor(() => d().querySelectorAll('[data-testid="backup-list"] li').length === 1 && has("Backup saved")));
+          d().querySelector('[aria-label^="Restore backup from"]').click();
+          log("p9 settings: restore asks first, with counts", await waitFor(() => /3 customers and \d+ orders/.test(d().querySelector('[data-testid="restore-summary"]')?.textContent || "")));
+          clickDialogButton("Restore and Restart");
+          log("p9 settings: browser preview explains restore needs the app", await waitFor(() => has("Restoring works in the desktop app")));
+
+          flush();
+        } catch (err) {
+          out.push("ERROR | " + (err && err.stack ? err.stack : String(err)));
+          flush();
+        }
+      }
+
+      main();
+    </script>
+  </body>
+</html>

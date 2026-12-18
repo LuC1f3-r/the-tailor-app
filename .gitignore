@@ -1,0 +1,64 @@
+# OS and editor files
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# Local agent configuration and notes
+AGENTS.md
+.agents/
+.claude/
+.codex/
+.cursor/
+/context/*
+!/context/shop-guide-install-invoice-backup.md
+
+# Dependencies, build output, and installers
+node_modules/
+/dist/
+/release/
+/out/
+*.exe
+*.dmg
+*.blockmap
+.vite/
+.cache/
+*.tsbuildinfo
+npm-debug.log*
+*.log
+
+# Test output and screenshots
+/coverage/
+/playwright-report/
+/test-results/
+/new-order.png
+/order-detail.png
+/orders-list.png
+
+# Local credentials and signing keys
+.env
+.env.*
+!.env.example
+!.env.template
+.npmrc
+.aws/
+.ssh/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local customer data, backups, and invoice exports
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite-*
+*.sqlite.*
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.*
+*.pdf

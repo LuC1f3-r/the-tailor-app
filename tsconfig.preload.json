@@ -1,0 +1,13 @@
+{
+  // Sandboxed preload scripts must be CommonJS: Electron can't load an ESM preload with
+  // sandbox: true. Built on its own into dist/preload, then copied next to main.js as
+  // preload.cjs (package.json is "type": "module", so a .js file would be read as ESM).
+  "extends": "./tsconfig.electron.json",
+  "compilerOptions": {
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "outDir": "dist/preload"
+  },
+  "include": ["electron/preload.ts"],
+  "exclude": ["node_modules", "dist", "release"]
+}
